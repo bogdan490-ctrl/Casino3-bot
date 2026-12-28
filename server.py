@@ -1,736 +1,621 @@
-import asyncio
-import random
-import os
-import sqlite3
-import time
-import json
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, PreCheckoutQuery, LabeledPrice, WebAppInfo, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
-import uvicorn
+# server.py — Nova backend
+# pip install fastapi uvicorn asyncpg aiogram python-dotenv
+import os, json, hmac, hashlib, random, string, asyncio
+from datetime import datetime, timezone, timedelta
+from urllib.parse import parse_qsl
+from contextlib import asynccontextmanager
 
-# ===== НАСТРОЙКИ =====
+import asyncpg
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# ===== CONFIG =====
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN не задан! Добавь в Environment Variables на Render.")
+DATABASE_URL = os.getenv("DATABASE_URL")
+WEBAPP_URL = os.getenv("WEBAPP_URL")
+BOT_USERNAME = os.getenv("BOT_USERNAME", "nova_bot")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+PORT = int(os.getenv("PORT", "3000"))
 
-ADMIN_ID = 8491030557
-WEB_APP_URL = "https://casino-bot-ojim.onrender.com"
+if not BOT_TOKEN: raise RuntimeError("BOT_TOKEN не задан")
+if not DATABASE_URL: raise RuntimeError("DATABASE_URL не задан")
+if not WEBAPP_URL: raise RuntimeError("WEBAPP_URL не задан")
 
-bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-dp = Dispatcher(storage=MemoryStorage())
-app = FastAPI()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-class SupportState(StatesGroup):
-    waiting_for_msg = State()
+# ===== CONSTANTS =====
+DAILY_BONUS = 0.001
+REFERRAL_PERCENT = 0.10
+TRADE_FEE = 0.02
+LOTTERY_COST = 1.0
+LOTTERY_WIN_CHANCE = 0.3
+LOTTERY_PRIZE = 2.0
 
-# ===== БАЗА =====
-DB_PATH = "casino.db"
+TASKS = [
+    {"id": "first_buy", "title": "Первая покупка NV", "reward": 0.5, "desc": "Купи NV"},
+    {"id": "first_withdraw", "title": "Первый вывод", "reward": 0.5, "desc": "Создай заявку на вывод"},
+    {"id": "daily_once", "title": "Забрать ежедневный бонус", "reward": 0.2, "desc": "1 раз"},
+    {"id": "set_addr", "title": "Указать TON адрес", "reward": 0.2, "desc": "/setaddr"},
+    {"id": "trade_once", "title": "Совершить сделку", "reward": 0.3, "desc": "Купить/продать"},
+]
 
-# WAL mode — убивает лаги SQLite (параллельные чтения не блокируют запись)
-def _init_wal():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.close()
-_init_wal()
+ACHIEVEMENTS = [
+    {"id": "first_nv", "title": "Первые NV", "desc": "Купить 1 NV", "cond": lambda u: float(u["balance"]) >= 1},
+    {"id": "rich", "title": "Богач", "desc": "Накопить 100 NV", "cond": lambda u: float(u["balance"]) >= 100},
+    {"id": "trader", "title": "Трейдер", "desc": "Совершить сделку", "cond": lambda u: u.get("trades", 0) >= 1},
+    {"id": "referrer", "title": "Реферер", "desc": "Пригласить друга", "cond": lambda u: u.get("refs", 0) >= 1},
+]
 
-def init_db():
-    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS users (uid TEXT PRIMARY KEY, balance REAL, last_bonus INTEGER DEFAULT 0)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS promos (code TEXT PRIMARY KEY, amount REAL)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT, item_name TEXT, item_price REAL, date TEXT)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS market (id INTEGER PRIMARY KEY AUTOINCREMENT, seller_id TEXT, item_name TEXT, item_price REAL, price REAL, status TEXT DEFAULT 'active', created_at INTEGER)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS duels (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        creator_id TEXT,
-        stake REAL,
-        opponent_id TEXT,
-        status TEXT DEFAULT 'waiting',
-        winner_id TEXT,
-        created_at INTEGER
-    )''')
-    c.execute('''CREATE TABLE IF NOT EXISTS stats (uid TEXT PRIMARY KEY, total_bets INTEGER DEFAULT 0, total_won REAL DEFAULT 0, total_lost REAL DEFAULT 0, best_crash REAL DEFAULT 0, favorite_game TEXT DEFAULT 'none')''')
-    c.execute('''CREATE TABLE IF NOT EXISTS feed (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT, name TEXT, action TEXT, details TEXT, timestamp INTEGER)''')
-    c.execute("CREATE INDEX IF NOT EXISTS idx_market_status ON market(status)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_market_seller ON market(seller_id)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_feed_id ON feed(id)")
-    conn.commit(); conn.close()
+# ===== GLOBALS =====
+db_pool: asyncpg.Pool | None = None
+bot: Bot | None = None
+dp: Dispatcher | None = None
 
-init_db()
+# ===== DB =====
+async def init_db():
+    async with db_pool.acquire() as conn:
+        await conn.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id BIGINT PRIMARY KEY,
+            username TEXT,
+            balance NUMERIC(18,4) DEFAULT 0,
+            ton_address TEXT,
+            ref_code TEXT UNIQUE,
+            referred_by BIGINT,
+            last_daily TIMESTAMPTZ,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS tx (
+            id SERIAL PRIMARY KEY,
+            from_id BIGINT,
+            to_id BIGINT,
+            amount NUMERIC(18,4),
+            type TEXT,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS withdrawals (
+            id SERIAL PRIMARY KEY,
+            user_id BIGINT,
+            amount NUMERIC(18,4),
+            ton_address TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS orders (
+            id SERIAL PRIMARY KEY,
+            user_id BIGINT,
+            side TEXT,
+            amount NUMERIC(18,4),
+            price NUMERIC(18,4),
+            status TEXT DEFAULT 'open',
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS tasks_done (
+            user_id BIGINT,
+            task_id TEXT,
+            PRIMARY KEY (user_id, task_id)
+        );
+        CREATE TABLE IF NOT EXISTS notifications (
+            id SERIAL PRIMARY KEY,
+            user_id BIGINT,
+            title TEXT,
+            body TEXT,
+            read BOOLEAN DEFAULT FALSE,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        """)
+    print("DB migrated")
 
-def get_user(uid):
-    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-    c.execute("SELECT balance, last_bonus FROM users WHERE uid=?", (str(uid),))
-    row = c.fetchone()
-    if not row:
-        c.execute("INSERT INTO users (uid, balance) VALUES (?, ?)", (str(uid), 0.00))
-        conn.commit(); balance = 0.00; last_bonus = 0
-    else: balance, last_bonus = row
-    conn.close(); return {"balance": balance, "last_bonus": last_bonus}
+def gen_ref_code() -> str:
+    return ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
 
-def update_balance(uid, amount):
-    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-    c.execute("UPDATE users SET balance = balance + ? WHERE uid=?", (round(amount, 2), str(uid)))
-    conn.commit(); conn.close()
+async def get_user(user_id: int):
+    async with db_pool.acquire() as conn:
+        return await conn.fetchrow("SELECT * FROM users WHERE user_id=$1", user_id)
 
-def add_inv(uid, name, price):
-    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-    c.execute("INSERT INTO inventory (uid, item_name, item_price, date) VALUES (?, ?, ?, ?)", (str(uid), name, price, str(time.time())))
-    conn.commit(); conn.close()
+async def ensure_user(user_id: int, username: str = "", referred_by: int | None = None):
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM users WHERE user_id=$1", user_id)
+        if row:
+            return row
+        code = gen_ref_code()
+        await conn.execute(
+            """INSERT INTO users(user_id, username, ref_code, referred_by)
+               VALUES($1,$2,$3,$4) ON CONFLICT(user_id) DO NOTHING""",
+            user_id, username, code, referred_by)
+        return await conn.fetchrow("SELECT * FROM users WHERE user_id=$1", user_id)
 
-def get_inv(uid):
-    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-    c.execute("SELECT id, item_name, item_price FROM inventory WHERE uid=?", (str(uid),))
-    rows = c.fetchall(); conn.close(); return rows
+async def add_balance(user_id: int, amount: float):
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id=$2", amount, user_id)
 
-def add_feed(uid, name, action, details):
-    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-    c.execute("INSERT INTO feed (uid, name, action, details, timestamp) VALUES (?,?,?,?,?)",
-              (str(uid), name, action, details, int(time.time())))
-    c.execute("DELETE FROM feed WHERE id NOT IN (SELECT id FROM feed ORDER BY id DESC LIMIT 30)")
-    conn.commit(); conn.close()
+async def log_tx(from_id, to_id, amount: float, type_: str):
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO tx(from_id, to_id, amount, type) VALUES($1,$2,$3,$4)",
+            from_id, to_id, amount, type_)
 
-def get_stats(uid):
-    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-    c.execute("SELECT total_bets, total_won, total_lost, best_crash, favorite_game FROM stats WHERE uid=?", (str(uid),))
-    row = c.fetchone()
-    if not row:
-        c.execute("INSERT INTO stats (uid) VALUES (?)", (str(uid),))
-        conn.commit(); conn.close()
-        return {"total_bets": 0, "total_won": 0, "total_lost": 0, "best_crash": 0, "favorite_game": "none"}
-    conn.close()
-    return {"total_bets": row[0], "total_won": row[1], "total_lost": row[2], "best_crash": row[3], "favorite_game": row[4]}
+async def notify(user_id: int, title: str, body: str):
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO notifications(user_id, title, body) VALUES($1,$2,$3)",
+            user_id, title, body)
 
-def update_stat(uid, field, value, mode="set"):
-    ALLOWED = {"total_bets", "total_won", "total_lost", "best_crash", "favorite_game"}
-    if field not in ALLOWED: return
-    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-    c.execute("INSERT OR IGNORE INTO stats (uid) VALUES (?)", (str(uid),))
-    if mode == "inc":
-        c.execute(f"UPDATE stats SET {field} = {field} + ? WHERE uid=?", (value, str(uid)))
-    elif mode == "max":
-        c.execute(f"UPDATE stats SET {field} = MAX({field}, ?) WHERE uid=?", (value, str(uid)))
-    else:
-        c.execute(f"UPDATE stats SET {field} = ? WHERE uid=?", (value, str(uid)))
-    conn.commit(); conn.close()
+# ===== AUTH =====
+def validate_init_data(init_data: str) -> dict | None:
+    if not init_data:
+        return None
+    try:
+        params = dict(parse_qsl(init_data, keep_blank_values=True))
+    except Exception:
+        return None
+    received_hash = params.pop("hash", None)
+    if not received_hash:
+        return None
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    calc_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+    if calc_hash != received_hash:
+        return None
+    try:
+        return json.loads(params.get("user", "{}"))
+    except Exception:
+        return None
 
-# ===== БАЗА ПОДАРКОВ =====
-GIFTS = {
-    "common": [
-        {"name": "🌹 Роза", "price": 0.5}, {"name": "🧸 Мишка", "price": 0.8},
-        {"name": "🎁 Подарок", "price": 1.0}, {"name": "🍰 Тортик", "price": 1.2},
-        {"name": "🎈 Шарик", "price": 0.3}, {"name": "🍕 Пицца", "price": 1.5},
-        {"name": "💌 Письмо", "price": 0.4}, {"name": "🎓 Диплом", "price": 1.8},
-        {"name": "🍀 Клевер", "price": 1.0}, {"name": "🍄 Гриб", "price": 0.6},
-        {"name": "🍉 Арбуз", "price": 0.9}, {"name": "🍔 Бургер", "price": 1.3},
-        {"name": "🎂 Торт", "price": 2.0}, {"name": "🏀 Мяч", "price": 0.7},
-        {"name": "🎧 Наушники", "price": 1.9}, {"name": "☕ Кофе", "price": 0.5}
-    ],
-    "uncommon": [
-        {"name": "🌻 Подсолнух", "price": 3.0}, {"name": "🐱 Кот", "price": 4.0},
-        {"name": "🐶 Собака", "price": 3.5}, {"name": "🦊 Лиса", "price": 4.5},
-        {"name": "🐼 Панда", "price": 5.0}, {"name": "🏆 Кубок", "price": 4.0},
-        {"name": "🚗 Машина", "price": 5.0}, {"name": "✈️ Самолет", "price": 4.8}
-    ],
-    "rare": [
-        {"name": "💎 Кристалл", "price": 10.0}, {"name": "🔮 Шар", "price": 12.0},
-        {"name": "🦄 Единорог", "price": 15.0}, {"name": "🦁 Лев", "price": 18.0},
-        {"name": "🐉 Дракон", "price": 25.0}, {"name": "💍 Кольцо", "price": 20.0}
-    ],
-    "legendary": [
-        {"name": "🚀 Ракета", "price": 50.0}, {"name": "👑 Корона", "price": 100.0},
-        {"name": "💎 Эксклюзив", "price": 250.0}, {"name": "🐸 Пепе", "price": 500.0},
-        {"name": "🏆 Кубок Мира", "price": 1000.0}, {"name": "🦍 Горилла", "price": 300.0}
-    ]
-}
+async def auth(request: Request) -> dict:
+    init_data = request.headers.get("x-init-data", "")
+    user = validate_init_data(init_data)
+    if not user:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    await ensure_user(user["id"], user.get("username", "") or "")
+    return user
 
-def find_gift(name):
-    for cat in GIFTS.values():
-        for g in cat:
-            if g["name"] == name: return g
-    return None
+# ===== AIogram =====
+def is_admin(user_id: int) -> bool:
+    return user_id == ADMIN_ID
 
-def open_case_logic(case_id):
-    if case_id == "bronze":
-        roll = random.uniform(0, 100)
-        if roll < 85: cat = "common"
-        elif roll < 97: cat = "uncommon"
-        elif roll < 99.9: cat = "rare"
-        else: cat = "legendary"
-    elif case_id == "silver":
-        roll = random.uniform(0, 100)
-        if roll < 60: cat = "common"
-        elif roll < 90: cat = "uncommon"
-        elif roll < 99: cat = "rare"
-        else: cat = "legendary"
-    elif case_id == "gold":
-        roll = random.uniform(0, 100)
-        if roll < 30: cat = "common"
-        elif roll < 70: cat = "uncommon"
-        elif roll < 95: cat = "rare"
-        else: cat = "legendary"
-    elif case_id == "diamond":
-        roll = random.uniform(0, 100)
-        if roll < 10: cat = "common"
-        elif roll < 30: cat = "uncommon"
-        elif roll < 80: cat = "rare"
-        else: cat = "legendary"
-    return random.choice(GIFTS[cat])
+async def cmd_start(message: types.Message):
+    args = message.text.split(maxsplit=1)
+    referred_by = None
+    if len(args) > 1 and args[1].startswith("ref_"):
+        code = args[1][4:]
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT user_id FROM users WHERE ref_code=$1", code)
+            if row and row["user_id"] != message.from_user.id:
+                referred_by = row["user_id"]
+    await ensure_user(message.from_user.id, message.from_user.username or "", referred_by=referred_by)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🚀 Открыть Nova", web_app=WebAppInfo(url=WEBAPP_URL))
+    ]])
+    await message.answer(
+        f"Привет, {message.from_user.first_name}!\n\n"
+        "✨ Nova — твоя внутренняя валюта NV.\n"
+        "100 Stars = 1 NV\n"
+        "1 NV = 1 TON при выводе\n\n"
+        "Открой приложение:",
+        reply_markup=kb)
 
-# ===== АКТИВНЫЕ СЕССИИ МИН =====
-mine_sessions = {}
+async def cmd_setaddr(message: types.Message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Использование: /setaddr <TON адрес>")
+        return
+    addr = parts[1].strip()
+    await ensure_user(message.from_user.id, message.from_user.username or "")
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE users SET ton_address=$1 WHERE user_id=$2", addr, message.from_user.id)
+    await message.answer(f"✅ Адрес сохранён: {addr}")
+
+async def cmd_balance(message: types.Message):
+    await ensure_user(message.from_user.id, message.from_user.username or "")
+    u = await get_user(message.from_user.id)
+    await message.answer(f"💰 Баланс: {float(u['balance']):.4f} NV")
+
+async def cmd_ref(message: types.Message):
+    await ensure_user(message.from_user.id, message.from_user.username or "")
+    u = await get_user(message.from_user.id)
+    link = f"https://t.me/{BOT_USERNAME}?start=ref_{u['ref_code']}"
+    await message.answer(f"🔗 Твоя реферальная ссылка:\n{link}\n\nЗа каждого друга — {int(REFERRAL_PERCENT*100)}% от его покупок NV")
+
+# ===== ADMIN =====
+async def cmd_admin(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(
+        "🛠 Команды админа:\n"
+        "/addnv <user_id> <amount> — выдать NV\n"
+        "/setnv <user_id> <amount> — установить баланс\n"
+        "/users — последние 20 пользователей\n"
+        "/withdrawals — заявки на вывод\n"
+        "/approve <id> — подтвердить вывод\n"
+        "/stats — общая статистика\n"
+        "/broadcast <текст> — рассылка")
+
+async def cmd_addnv(message: types.Message):
+    if not is_admin(message.from_user.id): return
+    parts = message.text.split()
+    if len(parts) < 3:
+        await message.answer("Использование: /addnv <user_id> <amount>"); return
+    try:
+        uid = int(parts[1]); amount = float(parts[2])
+    except ValueError:
+        await message.answer("Неверный формат"); return
+    await ensure_user(uid, "")
+    await add_balance(uid, amount)
+    await log_tx(None, uid, amount, "admin_grant")
+    await message.answer(f"✅ Выдано {amount} NV пользователю {uid}")
+
+async def cmd_setnv(message: types.Message):
+    if not is_admin(message.from_user.id): return
+    parts = message.text.split()
+    if len(parts) < 3:
+        await message.answer("Использование: /setnv <user_id> <amount>"); return
+    try:
+        uid = int(parts[1]); amount = float(parts[2])
+    except ValueError:
+        await message.answer("Неверный формат"); return
+    await ensure_user(uid, "")
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE users SET balance=$1 WHERE user_id=$2", amount, uid)
+    await message.answer(f"✅ Баланс {uid} установлен: {amount} NV")
+
+async def cmd_users(message: types.Message):
+    if not is_admin(message.from_user.id): return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT user_id, username, balance FROM users ORDER BY created_at DESC LIMIT 20")
+    if not rows:
+        await message.answer("Пользователей нет"); return
+    text = "\n".join(
+        f"`{r['user_id']}` @{r['username'] or '—'} — {float(r['balance']):.4f} NV"
+        for r in rows)
+    await message.answer(f"👥 Последние пользователи:\n{text}", parse_mode="Markdown")
+
+async def cmd_withdrawals(message: types.Message):
+    if not is_admin(message.from_user.id): return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM withdrawals WHERE status='pending' ORDER BY id DESC LIMIT 20")
+    if not rows:
+        await message.answer("Заявок нет"); return
+    text = "\n".join(
+        f"#{r['id']} user={r['user_id']} {float(r['amount']):.4f} NV → `{r['ton_address']}`"
+        for r in rows)
+    await message.answer(f"💸 Заявки на вывод:\n{text}\n\n/approve <id> — подтвердить", parse_mode="Markdown")
+
+async def cmd_approve(message: types.Message):
+    if not is_admin(message.from_user.id): return
+    parts = message.text.split()
+    if len(parts) < 2:
+        await message.answer("Использование: /approve <id>"); return
+    wid = int(parts[1])
+    async with db_pool.acquire() as conn:
+        w = await conn.fetchrow("SELECT * FROM withdrawals WHERE id=$1 AND status='pending'", wid)
+        if not w:
+            await message.answer("Заявка не найдена"); return
+        await conn.execute("UPDATE withdrawals SET status='sent' WHERE id=$1", wid)
+    await notify(w["user_id"], "Вывод выполнен", f"{float(w['amount']):.4f} NV → TON отправлено")
+    await message.answer(f"✅ Заявка #{wid} подтверждена (отправь TON вручную на `{w['ton_address']}`)", parse_mode="Markdown")
+
+async def cmd_stats(message: types.Message):
+    if not is_admin(message.from_user.id): return
+    async with db_pool.acquire() as conn:
+        users = await conn.fetchval("SELECT COUNT(*) FROM users")
+        total_nv = await conn.fetchval("SELECT COALESCE(SUM(balance),0) FROM users")
+        tx_count = await conn.fetchval("SELECT COUNT(*) FROM tx")
+        pending = await conn.fetchval("SELECT COUNT(*) FROM withdrawals WHERE status='pending'")
+    await message.answer(
+        f"📊 Статистика Nova:\n"
+        f"Пользователей: {users}\n"
+        f"Всего NV в системе: {float(total_nv):.4f}\n"
+        f"Транзакций: {tx_count}\n"
+        f"Заявок на вывод: {pending}")
+
+async def cmd_broadcast(message: types.Message):
+    if not is_admin(message.from_user.id): return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Использование: /broadcast <текст>"); return
+    text = parts[1]
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT user_id FROM users")
+    sent = 0
+    for r in rows:
+        try:
+            await bot.send_message(r["user_id"], text); sent += 1
+        except Exception:
+            pass
+    await message.answer(f"✅ Рассылка отправлена: {sent}/{len(rows)}")
+
+# ===== LIFESPAN =====
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global db_pool, bot, dp
+    db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+    await init_db()
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher()
+    for name, handler in [
+        ("start", cmd_start), ("setaddr", cmd_setaddr), ("balance", cmd_balance),
+        ("ref", cmd_ref), ("admin", cmd_admin), ("addnv", cmd_addnv),
+        ("setnv", cmd_setnv), ("users", cmd_users), ("withdrawals", cmd_withdrawals),
+        ("approve", cmd_approve), ("stats", cmd_stats), ("broadcast", cmd_broadcast),
+    ]:
+        dp.message.register(handler, Command(name))
+    polling_task = asyncio.create_task(dp.start_polling(bot))
+    print("Bot started")
+    yield
+    polling_task.cancel()
+    await bot.session.close()
+    await db_pool.close()
+
+# ===== FASTAPI =====
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+@app.get("/")
+async def root(): return JSONResponse({"ok": True, "name": "Nova", "currency": "NV"})
+
+@app.get("/health")
+async def health(): return {"ok": True}
+
+@app.get("/app")
+async def serve_app(): return FileResponse("app.html")
 
 # ===== API =====
-class UserAction(BaseModel):
-    user_id: str
-    action: str
-    code: str = ""
-    case_id: str = ""
-    amount: float = 0.0
-    item_id: int = -1
-    cell: int = -1
-    target_item: str = ""
-    market_id: int = -1
-    duel_id: int = -1
+@app.get("/api/me")
+async def api_me(request: Request):
+    user = await auth(request)
+    u = await get_user(user["id"])
+    async with db_pool.acquire() as conn:
+        has_notif = await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM notifications WHERE user_id=$1 AND read=FALSE)", user["id"])
+    return {"balance": float(u["balance"]), "ton_address": u["ton_address"],
+            "ref_code": u["ref_code"], "has_notifications": has_notif}
 
-@app.post("/api/action")
-async def api_action(req: UserAction):
-    if req.action == "promo":
-        code = req.code.upper()
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT amount FROM promos WHERE code=?", (code,))
-        row = c.fetchone()
-        if row:
-            amount = row[0]
-            update_balance(req.user_id, amount)
-            c.execute("DELETE FROM promos WHERE code=?", (code,))
-            conn.commit(); conn.close()
-            return {"success": True, "msg": f"✅ Промокод активирован! +{amount} 💎"}
-        conn.close()
-        return {"success": False, "msg": "❌ Неверный промокод"}
+@app.post("/api/buy")
+async def api_buy(request: Request):
+    user = await auth(request)
+    body = await request.json()
+    amount = float(body.get("amount", 0))
+    if amount <= 0: raise HTTPException(400, "bad amount")
+    await add_balance(user["id"], amount)
+    await log_tx(None, user["id"], amount, "buy")
+    u = await get_user(user["id"])
+    if u["referred_by"]:
+        bonus = amount * REFERRAL_PERCENT
+        await add_balance(u["referred_by"], bonus)
+        await log_tx(None, u["referred_by"], bonus, "referral_bonus")
+    await notify(user["id"], "Покупка NV", f"Куплено {amount} NV")
+    return {"ok": True}
 
-    elif req.action == "daily_case":
-        user = get_user(req.user_id)
-        now = int(time.time())
-        if now - user["last_bonus"] > 86400:
-            conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-            c.execute("UPDATE users SET last_bonus=? WHERE uid=?", (now, str(req.user_id)))
-            conn.commit(); conn.close()
-            if random.random() < 0.01: item = random.choice(GIFTS["legendary"])
-            elif random.random() < 0.1: item = random.choice(GIFTS["rare"])
-            else: item = random.choice(GIFTS["common"])
-            add_inv(req.user_id, item["name"], item["price"])
-            return {"success": True, "item": item["name"], "price": item["price"], "msg": f"🎁 Выпало: {item['name']}"}
-        return {"success": False, "msg": "❌ Приходи завтра!"}
+@app.post("/api/withdraw")
+async def api_withdraw(request: Request):
+    user = await auth(request)
+    body = await request.json()
+    amount = float(body.get("amount", 0))
+    if amount <= 0: raise HTTPException(400, "bad amount")
+    u = await get_user(user["id"])
+    if not u["ton_address"]: raise HTTPException(400, "no ton address")
+    if float(u["balance"]) < amount: raise HTTPException(400, "not enough balance")
+    await add_balance(user["id"], -amount)
+    await log_tx(user["id"], None, amount, "withdraw_request")
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO withdrawals(user_id, amount, ton_address) VALUES($1,$2,$3)",
+            user["id"], amount, u["ton_address"])
+    await notify(user["id"], "Заявка на вывод", f"{amount} NV → TON")
+    return {"ok": True}
 
-    elif req.action == "withdraw":
-        balance = get_user(req.user_id)["balance"]
-        if balance >= req.amount >= 500.0:
-            update_balance(req.user_id, -req.amount)
-            stars = int(req.amount * 50)
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"appr_{req.user_id}_{req.amount}_{stars}"),
-                 InlineKeyboardButton(text="❌ Отклонить", callback_data=f"decl_{req.user_id}_{req.amount}")]
-            ])
-            await bot.send_message(ADMIN_ID, f"💸 <b>ЗАЯВКА НА ВЫВОД</b>\nID: <code>{req.user_id}</code>\nСумма: {req.amount} 💎\nВыдать: {stars} ⭐", reply_markup=kb)
-            return {"success": True, "msg": f"✅ Заявка на {req.amount} 💎 создана. Ожидайте."}
-        return {"success": False, "msg": "❌ Минимум 500 💎"}
+@app.get("/api/history")
+async def api_history(request: Request):
+    user = await auth(request)
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM tx WHERE from_id=$1 OR to_id=$1 ORDER BY id DESC LIMIT 20",
+            user["id"])
+    return [dict(r) for r in rows]
 
-    elif req.action == "open_case":
-        prices = {"bronze": 2.0, "silver": 5.0, "gold": 10.0, "diamond": 20.0}
-        price = prices.get(req.case_id, 2.0)
-        if get_user(req.user_id)["balance"] < price:
-            return {"success": False, "msg": "Недостаточно средств"}
-        update_balance(req.user_id, -price)
-        item = open_case_logic(req.case_id)
-        add_inv(req.user_id, item["name"], item["price"])
-        update_stat(req.user_id, "total_bets", 1, "inc")
-        add_feed(req.user_id, "Игрок", "case", f"открыл кейс → {item['name']}")
-        return {"success": True, "item": item["name"], "price": item["price"], "new_balance": get_user(req.user_id)["balance"]}
+@app.post("/api/daily")
+async def api_daily(request: Request):
+    user = await auth(request)
+    u = await get_user(user["id"])
+    async with db_pool.acquire() as conn:
+        if u["last_daily"]:
+            now = datetime.now(timezone.utc)
+            if now - u["last_daily"] < timedelta(hours=24):
+                raise HTTPException(400, "already claimed")
+        await conn.execute(
+            "UPDATE users SET last_daily=NOW(), balance=balance+$1 WHERE user_id=$2",
+            DAILY_BONUS, user["id"])
+        await log_tx(None, user["id"], DAILY_BONUS, "daily_bonus")
+    await notify(user["id"], "Ежедневный бонус", f"+{DAILY_BONUS} NV")
+    return {"ok": True, "amount": DAILY_BONUS}
 
-    elif req.action == "sell_item":
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT item_name, item_price FROM inventory WHERE id=? AND uid=?", (req.item_id, str(req.user_id)))
-        row = c.fetchone()
-        if row:
-            name, price = row
-            sell_price = round(price * 0.8, 2)
-            c.execute("DELETE FROM inventory WHERE id=?", (req.item_id,))
-            conn.commit(); conn.close()
-            update_balance(req.user_id, sell_price)
-            return {"success": True, "msg": f"✅ Продано: {name} за {sell_price} 💎", "new_balance": get_user(req.user_id)["balance"]}
-        conn.close()
-        return {"success": False, "msg": "Ошибка"}
+@app.get("/api/stats")
+async def api_stats(request: Request):
+    user = await auth(request)
+    async with db_pool.acquire() as conn:
+        bought = await conn.fetchval(
+            "SELECT COALESCE(SUM(amount),0) FROM tx WHERE to_id=$1 AND type='buy'", user["id"])
+        withdrawn = await conn.fetchval(
+            "SELECT COALESCE(SUM(amount),0) FROM tx WHERE from_id=$1 AND type='withdraw_request'", user["id"])
+        tx_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM tx WHERE from_id=$1 OR to_id=$1", user["id"])
+        bonus = await conn.fetchval(
+            "SELECT COALESCE(SUM(amount),0) FROM tx WHERE to_id=$1 AND type LIKE '%bonus%'", user["id"])
+        u = await conn.fetchrow("SELECT created_at FROM users WHERE user_id=$1", user["id"])
+    return {"total_bought": float(bought), "total_withdrawn": float(withdrawn),
+            "tx_count": tx_count, "total_bonus": float(bonus),
+            "created_at": u["created_at"].strftime("%d.%m.%Y") if u["created_at"] else "—"}
 
-    elif req.action == "sell_all":
-        inv = get_inv(req.user_id)
-        total_sell = 0
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        for i in inv:
-            total_sell += i[2] * 0.8
-            c.execute("DELETE FROM inventory WHERE id=?", (i[0],))
-        conn.commit(); conn.close()
-        update_balance(req.user_id, total_sell)
-        return {"success": True, "msg": f"✅ Продано всё за {round(total_sell, 2)} 💎", "new_balance": get_user(req.user_id)["balance"]}
+@app.get("/api/referral")
+async def api_referral(request: Request):
+    user = await auth(request)
+    u = await get_user(user["id"])
+    return {"code": u["ref_code"], "bot": BOT_USERNAME}
 
-    elif req.action == "get_inv":
-        inv = get_inv(req.user_id)
-        return {"success": True, "inv": [{"id": i[0], "name": i[1], "price": i[2]} for i in inv]}
+# ===== TRADE =====
+@app.get("/api/orders")
+async def api_orders(request: Request):
+    await auth(request)
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM orders WHERE status='open' ORDER BY id DESC LIMIT 30")
+    return [dict(r) for r in rows]
 
-    elif req.action == "get_shop":
-        return {"success": True, "shop": GIFTS}
+@app.post("/api/order")
+async def api_order(request: Request):
+    user = await auth(request)
+    body = await request.json()
+    side = body.get("side")
+    amount = float(body.get("amount", 0))
+    price = float(body.get("price", 0))
+    if side not in ("buy", "sell") or amount <= 0 or price <= 0:
+        raise HTTPException(400, "bad order")
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO orders(user_id, side, amount, price) VALUES($1,$2,$3,$4)",
+            user["id"], side, amount, price)
+    return {"ok": True}
 
-    elif req.action == "buy_shop":
-        real_item = find_gift(req.code)
-        if not real_item:
-            return {"success": False, "msg": "❌ Товар не найден"}
-        price = real_item["price"]
-        if get_user(req.user_id)["balance"] < price:
-            return {"success": False, "msg": f"❌ Недостаточно средств (нужно {price} 💎)"}
-        update_balance(req.user_id, -price)
-        add_inv(req.user_id, real_item["name"], real_item["price"])
-        return {"success": True, "msg": f"✅ Куплено: {real_item['name']} за {price} 💎", "new_balance": get_user(req.user_id)["balance"]}
-
-    elif req.action == "buy":
-        stars = int(req.amount * 100)
-        try:
-            await bot.send_invoice(
-                chat_id=req.user_id, title=f"{req.amount} Алмазов", description="Покупка валюты",
-                payload=f"buy_{req.amount}", currency="XTR", prices=[LabeledPrice(label="Алмазы", amount=stars)]
-            )
-            return {"success": True}
-        except Exception as e:
-            return {"success": False, "msg": str(e)}
-
-    elif req.action == "top":
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT uid, balance FROM users ORDER BY balance DESC LIMIT 10")
-        top = c.fetchall(); conn.close()
-        return {"success": True, "top": [{"id": u, "bal": round(b, 2)} for u, b in top]}
-
-    # ===== МИНЫ =====
-    elif req.action == "mines_start":
-        bet = req.amount
-        if bet < 0.10:
-            return {"success": False, "msg": "❌ Мин. ставка 0.10 💎"}
-        if get_user(req.user_id)["balance"] < bet:
-            return {"success": False, "msg": "❌ Недостаточно средств"}
-        update_balance(req.user_id, -bet)
-        all_cells = list(range(25))
-        mines = set(random.sample(all_cells, 12))
-        mine_sessions[req.user_id] = {"bet": bet, "mines": mines, "opened": set(), "mult": 1.0}
-        return {"success": True, "msg": "💣 Игра началась! Открывай клетки."}
-
-    elif req.action == "mines_open":
-        sess = mine_sessions.get(req.user_id)
-        if not sess:
-            return {"success": False, "msg": "❌ Нет активной игры"}
-        cell = req.cell
-        if cell < 0 or cell > 24:
-            return {"success": False, "msg": "❌ Неверная клетка"}
-        if cell in sess["opened"]:
-            return {"success": False, "msg": "❌ Уже открыта"}
-        if cell in sess["mines"]:
-            lost = sess["bet"]
-            del mine_sessions[req.user_id]
-            update_stat(req.user_id, "total_lost", lost, "inc")
-            update_stat(req.user_id, "favorite_game", "mines")
-            return {"success": True, "result": "boom", "cell": cell, "lost": lost,
-                    "msg": f"💥 БУМ! Ты потерял {lost} 💎"}
-        sess["opened"].add(cell)
-        n = len(sess["opened"])
-        sess["mult"] = round(1.0 + (n * 0.3) + (n * n * 0.05), 2)
-        return {"success": True, "result": "safe", "cell": cell, "mult": sess["mult"],
-                "opened": list(sess["opened"]), "msg": f"✅ Безопасно! x{sess['mult']}"}
-
-    elif req.action == "mines_cashout":
-        sess = mine_sessions.get(req.user_id)
-        if not sess or len(sess["opened"]) == 0:
-            return {"success": False, "msg": "❌ Нечего забирать"}
-        win = round(sess["bet"] * sess["mult"], 2)
-        update_balance(req.user_id, win)
-        update_stat(req.user_id, "total_won", win, "inc")
-        update_stat(req.user_id, "total_bets", 1, "inc")
-        update_stat(req.user_id, "favorite_game", "mines")
-        del mine_sessions[req.user_id]
-        return {"success": True, "msg": f"💰 Забрал {win} 💎 (x{sess['mult']})", "win": win}
-
-    # ===== АПГРЕЙД (новая математика шансов) =====
-    elif req.action == "upgrade_start":
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT item_name, item_price FROM inventory WHERE id=? AND uid=?", (req.item_id, str(req.user_id)))
-        row = c.fetchone()
-        if not row:
-            conn.close(); return {"success": False, "msg": "❌ Подарок не найден"}
-        src_name, src_price = row
-        target = find_gift(req.target_item)
-        if not target:
-            conn.close(); return {"success": False, "msg": "❌ Цель не найдена"}
-        if target["price"] <= src_price:
-            conn.close(); return {"success": False, "msg": "❌ Цель должна быть дороже"}
-        
-        # Базовая формула: чем дороже цель, тем ниже шанс
-        ratio = src_price / target["price"]
-        if target["price"] < 5: multiplier = 0.90
-        elif target["price"] < 50: multiplier = 0.70
-        elif target["price"] < 250: multiplier = 0.50
-        else: multiplier = 0.30
-        
-        real_chance = ratio * multiplier
-        real_chance = max(0.03, min(0.80, real_chance))
-        
-        display_chance = real_chance * 100
-        display_chance = round(display_chance + random.uniform(-3, 3), 1)
-        display_chance = max(2, min(85, display_chance))
-        
-        c.execute("DELETE FROM inventory WHERE id=?", (req.item_id,))
-        conn.commit(); conn.close()
-        
-        if random.random() < real_chance:
-            add_inv(req.user_id, target["name"], target["price"])
-            add_feed(req.user_id, "Игрок", "upgrade", f"апгрейднул {src_name} → {target['name']}!")
-            return {"success": True, "result": "win", "src": src_name, "target": target["name"], "chance": display_chance}
+@app.post("/api/take")
+async def api_take(request: Request):
+    user = await auth(request)
+    body = await request.json()
+    oid = int(body.get("id", 0))
+    async with db_pool.acquire() as conn:
+        o = await conn.fetchrow("SELECT * FROM orders WHERE id=$1 AND status='open'", oid)
+        if not o: raise HTTPException(404, "not found")
+        if o["user_id"] == user["id"]: raise HTTPException(400, "self trade")
+        seller = await conn.fetchrow("SELECT * FROM users WHERE user_id=$1", o["user_id"])
+        buyer = await conn.fetchrow("SELECT * FROM users WHERE user_id=$1", user["id"])
+        amt = float(o["amount"])
+        if o["side"] == "sell":
+            if float(seller["balance"]) < amt:
+                await conn.execute("UPDATE orders SET status='cancelled' WHERE id=$1", oid)
+                raise HTTPException(400, "seller insufficient")
+            await conn.execute("UPDATE users SET balance=balance-$1 WHERE user_id=$2", amt, seller["user_id"])
+            await conn.execute("UPDATE users SET balance=balance+$1 WHERE user_id=$2", amt*(1-TRADE_FEE), buyer["user_id"])
         else:
-            return {"success": True, "result": "lose", "src": src_name, "target": target["name"], "chance": display_chance}
+            if float(buyer["balance"]) < amt:
+                raise HTTPException(400, "buyer insufficient")
+            await conn.execute("UPDATE users SET balance=balance-$1 WHERE user_id=$2", amt, buyer["user_id"])
+            await conn.execute("UPDATE users SET balance=balance+$1 WHERE user_id=$2", amt*(1-TRADE_FEE), seller["user_id"])
+        await conn.execute("UPDATE orders SET status='filled' WHERE id=$1", oid)
+        await log_tx(seller["user_id"], buyer["user_id"], amt, "trade")
+    return {"ok": True}
 
-    # ===== БИРЖА (без минимума) =====
-    elif req.action == "market_list":
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT item_name, item_price FROM inventory WHERE id=? AND uid=?", (req.item_id, str(req.user_id)))
-        row = c.fetchone()
-        if not row:
-            conn.close(); return {"success": False, "msg": "❌ Подарок не найден"}
-        name, price = row
-        if req.amount <= 0:
-            conn.close(); return {"success": False, "msg": "❌ Цена должна быть больше 0"}
-        c.execute("DELETE FROM inventory WHERE id=?", (req.item_id,))
-        c.execute("INSERT INTO market (seller_id, item_name, item_price, price, status, created_at) VALUES (?,?,?,?, 'active', ?)",
-                  (str(req.user_id), name, price, round(req.amount, 2), int(time.time())))
-        conn.commit(); conn.close()
-        return {"success": True, "msg": f"✅ {name} выставлен за {round(req.amount, 2)} 💎"}
+# ===== TASKS =====
+@app.get("/api/tasks")
+async def api_tasks(request: Request):
+    user = await auth(request)
+    async with db_pool.acquire() as conn:
+        done = await conn.fetch("SELECT task_id FROM tasks_done WHERE user_id=$1", user["id"])
+        done_set = {r["task_id"] for r in done}
+    return [{**t, "done": t["id"] in done_set} for t in TASKS]
 
-    elif req.action == "market_buy":
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT seller_id, item_name, item_price, price FROM market WHERE id=? AND status='active'", (req.market_id,))
-        row = c.fetchone()
-        if not row:
-            conn.close(); return {"success": False, "msg": "❌ Лот не найден"}
-        seller_id, name, orig_price, list_price = row
-        if seller_id == req.user_id:
-            conn.close(); return {"success": False, "msg": "❌ Нельзя купить свой лот"}
-        if get_user(req.user_id)["balance"] < list_price:
-            conn.close(); return {"success": False, "msg": f"❌ Нужно {list_price} 💎"}
-        c.execute("UPDATE market SET status='sold' WHERE id=?", (req.market_id,))
-        conn.commit(); conn.close()
-        update_balance(req.user_id, -list_price)
-        update_balance(seller_id, round(list_price * 0.9, 2))
-        add_inv(req.user_id, name, orig_price)
-        add_feed(req.user_id, "Игрок", "market_buy", f"купил {name} за {list_price} 💎")
-        return {"success": True, "msg": f"✅ Куплено {name} за {list_price} 💎"}
+@app.post("/api/tasks/claim")
+async def api_task_claim(request: Request):
+    user = await auth(request)
+    body = await request.json()
+    tid = body.get("id")
+    task = next((t for t in TASKS if t["id"] == tid), None)
+    if not task: raise HTTPException(404, "not found")
+    async with db_pool.acquire() as conn:
+        exists = await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM tasks_done WHERE user_id=$1 AND task_id=$2)",
+            user["id"], tid)
+        if exists: raise HTTPException(400, "already done")
+        await conn.execute("INSERT INTO tasks_done(user_id, task_id) VALUES($1,$2)", user["id"], tid)
+    await add_balance(user["id"], task["reward"])
+    await log_tx(None, user["id"], task["reward"], "task_" + tid)
+    return {"ok": True, "reward": task["reward"]}
 
-    elif req.action == "market_cancel":
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT item_name, item_price FROM market WHERE id=? AND seller_id=? AND status='active'", (req.market_id, str(req.user_id)))
-        row = c.fetchone()
-        if not row:
-            conn.close(); return {"success": False, "msg": "❌ Лот не найден"}
-        name, orig_price = row
-        c.execute("UPDATE market SET status='cancelled' WHERE id=?", (req.market_id,))
-        conn.commit(); conn.close()
-        add_inv(req.user_id, name, orig_price)
-        return {"success": True, "msg": "✅ Лот снят"}
+# ===== LEADERBOARD =====
+@app.get("/api/leaderboard")
+async def api_leaderboard(request: Request):
+    await auth(request)
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT user_id, username, balance FROM users ORDER BY balance DESC LIMIT 10")
+    return [{"user_id": r["user_id"], "username": r["username"] or "user",
+             "balance": float(r["balance"])} for r in rows]
 
-    elif req.action == "market_get":
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT id, seller_id, item_name, price FROM market WHERE status='active' AND seller_id != ? ORDER BY price ASC LIMIT 50", (str(req.user_id),))
-        rows = c.fetchall()
-        c.execute("SELECT id, item_name, price FROM market WHERE status='active' AND seller_id = ? ORDER BY price ASC", (str(req.user_id),))
-        own = c.fetchall()
-        conn.close()
-        return {"success": True,
-                "lots": [{"id": r[0], "seller": r[1], "name": r[2], "price": r[3]} for r in rows],
-                "own": [{"id": r[0], "name": r[1], "price": r[2]} for r in own]}
+# ===== CONVERT =====
+@app.post("/api/convert")
+async def api_convert(request: Request):
+    user = await auth(request)
+    body = await request.json()
+    amount = float(body.get("amount", 0))
+    if amount <= 0: raise HTTPException(400, "bad amount")
+    u = await get_user(user["id"])
+    if float(u["balance"]) < amount: raise HTTPException(400, "not enough balance")
+    await add_balance(user["id"], -amount)
+    await log_tx(user["id"], None, amount, "convert_to_ton")
+    return {"ok": True}
 
-    # ===== ДУЭЛИ НА АЛМАЗЫ =====
-    elif req.action == "duel_create":
-        stake = req.amount
-        if stake < 0.10:
-            return {"success": False, "msg": "❌ Мин. ставка 0.10 💎"}
-        if get_user(req.user_id)["balance"] < stake:
-            return {"success": False, "msg": "❌ Недостаточно средств"}
-        update_balance(req.user_id, -stake)
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("INSERT INTO duels (creator_id, stake, status, created_at) VALUES (?, ?, 'waiting', ?)",
-                  (str(req.user_id), round(stake, 2), int(time.time())))
-        conn.commit(); conn.close()
-        return {"success": True, "msg": f"✅ Дуэль на {stake} 💎 создана! Ждём соперника."}
+# ===== ACHIEVEMENTS =====
+@app.get("/api/achievements")
+async def api_achievements(request: Request):
+    user = await auth(request)
+    u = await get_user(user["id"])
+    async with db_pool.acquire() as conn:
+        trades = await conn.fetchval(
+            "SELECT COUNT(*) FROM tx WHERE (from_id=$1 OR to_id=$1) AND type='trade'", user["id"])
+        refs = await conn.fetchval(
+            "SELECT COUNT(*) FROM users WHERE referred_by=$1", user["id"])
+    ctx = {"balance": float(u["balance"]), "trades": trades, "refs": refs}
+    return [{**a, "unlocked": a["cond"](ctx)} for a in ACHIEVEMENTS]
 
-    elif req.action == "duel_join":
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT creator_id, stake FROM duels WHERE id=? AND status='waiting'", (req.duel_id,))
-        row = c.fetchone()
-        if not row:
-            conn.close(); return {"success": False, "msg": "❌ Дуэль не найдена"}
-        creator_id, stake = row
-        if creator_id == req.user_id:
-            conn.close(); return {"success": False, "msg": "❌ Нельзя играть с собой"}
-        if get_user(req.user_id)["balance"] < stake:
-            conn.close(); return {"success": False, "msg": f"❌ Нужно {stake} 💎"}
-        update_balance(req.user_id, -stake)
-        if random.random() < 0.5:
-            winner = creator_id
-        else:
-            winner = str(req.user_id)
-        bank = stake * 2
-        win_amount = round(bank * 0.9, 2)
-        c.execute("UPDATE duels SET opponent_id=?, status='finished', winner_id=? WHERE id=?",
-                  (str(req.user_id), winner, req.duel_id))
-        conn.commit(); conn.close()
-        update_balance(winner, win_amount)
-        update_stat(winner, "total_won", win_amount, "inc")
-        add_feed(winner, "Игрок", "duel_win", f"выиграл дуэль на {stake} 💎 (банк {win_amount} 💎)!")
-        return {"success": True, "you_win": winner == req.user_id, "win_amount": win_amount,
-                "msg": f"🎉 Ты выиграл {win_amount} 💎!" if winner == req.user_id else f"💥 Ты проиграл {stake} 💎"}
+# ===== LOTTERY =====
+@app.post("/api/lottery")
+async def api_lottery(request: Request):
+    user = await auth(request)
+    u = await get_user(user["id"])
+    if float(u["balance"]) < LOTTERY_COST:
+        raise HTTPException(400, "not enough balance")
+    await add_balance(user["id"], -LOTTERY_COST)
+    await log_tx(user["id"], None, LOTTERY_COST, "lottery_ticket")
+    win = random.random() < LOTTERY_WIN_CHANCE
+    if win:
+        await add_balance(user["id"], LOTTERY_PRIZE)
+        await log_tx(None, user["id"], LOTTERY_PRIZE, "lottery_win")
+        return {"ok": True, "win": True, "amount": LOTTERY_PRIZE}
+    return {"ok": True, "win": False, "amount": 0}
 
-    elif req.action == "duel_list":
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT id, creator_id, stake FROM duels WHERE status='waiting' AND creator_id != ? ORDER BY id DESC LIMIT 20", (str(req.user_id),))
-        rows = c.fetchall(); conn.close()
-        return {"success": True, "duels": [{"id": r[0], "creator": r[1], "stake": r[2]} for r in rows]}
+# ===== NOTIFICATIONS =====
+@app.get("/api/notifications")
+async def api_notifications(request: Request):
+    user = await auth(request)
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM notifications WHERE user_id=$1 ORDER BY id DESC LIMIT 20", user["id"])
+        await conn.execute("UPDATE notifications SET read=TRUE WHERE user_id=$1", user["id"])
+    return [dict(r) for r in rows]
 
-    # ===== ЛЕНТА =====
-    elif req.action == "feed_get":
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("SELECT name, action, details, timestamp FROM feed ORDER BY id DESC LIMIT 15")
-        rows = c.fetchall(); conn.close()
-        return {"success": True, "feed": [{"name": r[0], "action": r[1], "details": r[2], "time": r[3]} for r in rows]}
-
-    # ===== СТАТИСТИКА =====
-    elif req.action == "get_stats":
-        stats = get_stats(req.user_id)
-        inv = get_inv(req.user_id)
-        inv_value = sum(i[2] for i in inv)
-        return {"success": True, "stats": stats, "inv_count": len(inv), "inv_value": round(inv_value, 2)}
-
-    return {"success": False, "msg": "Unknown action"}
-
-@app.get("/api/balance/{user_id}")
-def api_balance(user_id: str): return {"balance": get_user(user_id)["balance"]}
-
-@dp.pre_checkout_query()
-async def pre_checkout(query: PreCheckoutQuery): await query.answer(ok=True)
-
-@dp.message(F.successful_payment)
-async def payment_ok(message: Message):
-    payload = message.successful_payment.invoice_payload
-    if payload.startswith("buy_"):
-        amount = float(payload.split("_")[1])
-        update_balance(message.from_user.id, amount)
-        await message.answer(f"✅ Оплата прошла! +{amount} Алмазов.")
-
-# ===== РАКЕТКА =====
-active_bets, player_names = {}, {}
-crash_mult, crash_running = 1.0, False
-clients, game_state = set(), "waiting"
-
-async def broadcast(msg):
-    for c in clients.copy():
-        try: await c.send_json(msg)
-        except: pass
-
-async def game_loop():
-    global crash_mult, crash_running, active_bets, game_state
-    while True:
-        game_state = "waiting"; active_bets.clear(); crash_mult = 1.0
-        for i in range(10, 0, -1):
-            await broadcast({"type": "waiting", "countdown": i, "players": active_bets, "names": player_names})
-            await asyncio.sleep(1)
-        if not active_bets: continue
-        roll = random.uniform(0, 100)
-        if roll < 45: crash_target = random.uniform(1.00, 1.20)
-        elif roll < 65: crash_target = random.uniform(1.20, 1.50)
-        elif roll < 95: crash_target = random.uniform(1.50, 5.00)
-        elif roll < 99.5: crash_target = random.uniform(5.00, 20.00)
-        else: crash_target = random.uniform(20.00, 150.00)
-        game_state = "flying"; crash_running = True
-        await broadcast({"type": "start"})
-        while crash_running:
-            await asyncio.sleep(0.1)
-            crash_mult += 0.015 * crash_mult
-            if crash_mult >= crash_target: crash_running = False
-            else: await broadcast({"type": "tick", "multiplier": round(crash_mult, 2)})
-        game_state = "crashed"
-        for uid_l, bet_l in active_bets.items():
-            update_stat(uid_l, "total_lost", bet_l, "inc")
-            update_stat(uid_l, "total_bets", 1, "inc")
-            update_stat(uid_l, "favorite_game", "crash")
-        await broadcast({"type": "crash", "multiplier": round(crash_target, 2)})
-        await asyncio.sleep(3)
-
-@app.websocket("/ws/{user_id}")
-async def ws_endpoint(websocket: WebSocket, user_id: str):
-    await websocket.accept(); clients.add(websocket)
-    try:
-        while True:
-            data = await websocket.receive_json()
-            if data.get("action") == "bet":
-                amt = float(data.get("amount", 0))
-                player_names[user_id] = data.get("name", "Игрок")
-                if game_state != "waiting":
-                    await websocket.send_json({"type": "error", "msg": "Ставки закрыты!"}); continue
-                if amt < 0.10:
-                    await websocket.send_json({"type": "error", "msg": "Мин. ставка 0.10"}); continue
-                if get_user(user_id)["balance"] >= amt:
-                    update_balance(user_id, -amt); active_bets[user_id] = amt
-                    await broadcast({"type": "waiting", "countdown": "...", "players": active_bets, "names": player_names})
-                else:
-                    await websocket.send_json({"type": "error", "msg": "Нет денег"})
-            elif data.get("action") == "cashout":
-                if game_state == "flying" and user_id in active_bets:
-                    bet = active_bets.pop(user_id); win = round(bet * crash_mult, 2)
-                    update_balance(user_id, win)
-                    update_stat(user_id, "total_won", win, "inc")
-                    update_stat(user_id, "total_bets", 1, "inc")
-                    update_stat(user_id, "best_crash", round(crash_mult, 2), "max")
-                    update_stat(user_id, "favorite_game", "crash")
-                    if crash_mult >= 5.0:
-                        add_feed(user_id, "Игрок", "crash_win", f"выиграл {win} 💎 на x{round(crash_mult, 2)}!")
-                    await websocket.send_json({"type": "cashed_out", "win": win})
-    except WebSocketDisconnect:
-        if websocket in clients: clients.remove(websocket)
-
-# ===== БОТ =====
-@dp.message(CommandStart())
-async def cmd_start(message: Message):
-    args = message.text.split()
-    user_id = str(message.from_user.id)
-    if len(args) > 1 and args[1].startswith("ref"):
-        ref_id = args[1].replace("ref", "")
-        if ref_id != user_id and ref_id.isdigit():
-            conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-            c.execute("SELECT uid FROM users WHERE uid=?", (user_id,))
-            already_exists = c.fetchone() is not None
-            conn.close()
-            if not already_exists:
-                conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-                c.execute("INSERT OR IGNORE INTO users (uid, balance) VALUES (?, ?)", (user_id, 0.10))
-                conn.commit(); conn.close()
-                update_balance(ref_id, 0.05)
-                try:
-                    await bot.send_message(ref_id, "🎉 По твоей ссылке зашёл новый игрок! +0.05 💎")
-                except: pass
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🚀 Играть", web_app=WebAppInfo(url=WEB_APP_URL))],
-        [InlineKeyboardButton(text="🆘 Анонимная поддержка", callback_data="support")]
-    ])
-    await message.answer("Добро пожаловать в Legendstars!", reply_markup=kb)
-
-@dp.callback_query(F.data == "support")
-async def support_start(cb: CallbackQuery, state: FSMContext):
-    await state.set_state(SupportState.waiting_for_msg)
-    await cb.message.answer("Напиши свой вопрос. Я передам его админу анонимно.")
-
-@dp.message(SupportState.waiting_for_msg)
-async def support_send(message: Message, state: FSMContext):
-    await state.clear()
-    try:
-        await bot.send_message(ADMIN_ID, f"📩 <b>Анонимное сообщение:</b>\n\n{message.text}\n\nОтвечать ему: /reply {message.from_user.id} текст")
-        await message.answer("✅ Сообщение отправлено!")
-    except: await message.answer("❌ Ошибка")
-
-@dp.message(Command("reply"))
-async def cmd_reply(message: Message):
-    if message.from_user.id != ADMIN_ID: return
-    try:
-        parts = message.text.split(maxsplit=2)
-        uid = int(parts[1]); text = parts[2]
-        await bot.send_message(uid, f"💬 <b>Ответ поддержки:</b>\n\n{text}")
-        await message.answer("✅ Отправлено")
-    except: await message.answer("❌ Формат: /reply ID ТЕКСТ")
-
-@dp.message(Command("admin"))
-async def cmd_admin(message: Message):
-    if message.from_user.id != ADMIN_ID: return
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💰 Выдать себе 100", callback_data="admin_give_self")],
-        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")]
-    ])
-    await message.answer("👑 <b>Админ-панель</b>", reply_markup=kb)
-
-@dp.callback_query(F.data == "admin_give_self")
-async def admin_give_self(cb: CallbackQuery):
-    if cb.from_user.id != ADMIN_ID: return
-    update_balance(ADMIN_ID, 100.0)
-    await cb.message.answer(f"✅ Выдано 100 💎. Баланс: {get_user(ADMIN_ID)['balance']}")
-    await cb.answer()
-
-@dp.callback_query(F.data == "admin_stats")
-async def admin_stats(cb: CallbackQuery):
-    if cb.from_user.id != ADMIN_ID: return
-    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-    c.execute("SELECT COUNT(*), SUM(balance) FROM users")
-    row = c.fetchone(); conn.close()
-    await cb.message.answer(f"👥 Игроков: {row[0]}\n💰 Всего: {round(row[1] or 0, 2)} 💎")
-    await cb.answer()
-
-@dp.message(Command("give"))
-async def cmd_give(message: Message):
-    if message.from_user.id != ADMIN_ID: return
-    try:
-        parts = message.text.split()
-        uid = int(parts[1]); amt = float(parts[2])
-        update_balance(uid, amt)
-        await message.answer(f"✅ Выдано {amt} 💎 игроку {uid}. Баланс: {get_user(uid)['balance']}")
-    except: await message.answer("❌ Формат: /give ID СУММА")
-
-@dp.message(Command("setpromo"))
-async def cmd_setpromo(message: Message):
-    if message.from_user.id != ADMIN_ID: return
-    try:
-        parts = message.text.split()
-        code = parts[1].upper(); amount = float(parts[2])
-        conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-        c.execute("INSERT OR REPLACE INTO promos (code, amount) VALUES (?, ?)", (code, amount))
-        conn.commit(); conn.close()
-        await message.answer(f"✅ Промокод {code} на {amount} 💎 создан!")
-    except Exception as e: await message.answer(f"❌ Ошибка: {e}")
-
-@dp.callback_query(F.data.startswith("appr_"))
-async def admin_approve(cb: CallbackQuery):
-    if cb.from_user.id != ADMIN_ID: return
-    try:
-        _, uid, amount, stars = cb.data.split("_")
-        await bot.send_message(uid, f"✅ Вывод подтвержден! Вам начислено {stars} ⭐")
-        await cb.message.edit_text(f"✅ Выплата {amount} 💎 (выдано {stars}⭐) подтверждена.")
-    except: await cb.answer("Ошибка")
-
-@dp.callback_query(F.data.startswith("decl_"))
-async def admin_decline(cb: CallbackQuery):
-    if cb.from_user.id != ADMIN_ID: return
-    try:
-        _, uid, amount = cb.data.split("_")
-        update_balance(uid, float(amount))
-        await bot.send_message(uid, f"❌ Вывод отклонен. Алмазы возвращены на баланс.")
-        await cb.message.edit_text(f"❌ Выплата {amount} 💎 отклонена. Алмазы возвращены.")
-    except: await cb.answer("Ошибка")
-
-@app.get("/", response_class=HTMLResponse)
-def read_index():
-    with open("index.html", "r", encoding="utf-8") as f: return f.read()
-
-@app.on_event("startup")
-async def startup():
-    asyncio.create_task(game_loop()); asyncio.create_task(dp.start_polling(bot))
+# ===== TODAY =====
+@app.get("/api/today")
+async def api_today(request: Request):
+    user = await auth(request)
+    async with db_pool.acquire() as conn:
+        bought = await conn.fetchval(
+            "SELECT COALESCE(SUM(amount),0) FROM tx WHERE to_id=$1 AND type='buy' AND created_at::date = NOW()::date",
+            user["id"])
+        tx_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM tx WHERE (from_id=$1 OR to_id=$1) AND created_at::date = NOW()::date",
+            user["id"])
+        bonus = await conn.fetchval(
+            "SELECT COALESCE(SUM(amount),0) FROM tx WHERE to_id=$1 AND type LIKE '%bonus%' AND created_at::date = NOW()::date",
+            user["id"])
+    return {"bought": float(bought), "tx": tx_count, "bonus": float(bonus)}
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
+    import uvicorn
+    uvicorn.run("server:app", host="0.0.0.0", port=PORT, reload=False)
