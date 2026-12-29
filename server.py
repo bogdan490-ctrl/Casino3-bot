@@ -247,8 +247,8 @@ async def root(): return JSONResponse({"ok": True, "name": "Nova", "currency": "
 async def health(): return {"ok": True}
 
 @app.get("/app")
-async def serve_app(): return FileResponse("app.html")
-
+async def serve_app(): return FileResponse("index.html")
+    
 # ===== API =====
 @app.get("/api/me")
 async def api_me(request: Request):
